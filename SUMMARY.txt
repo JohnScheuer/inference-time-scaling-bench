@@ -1,0 +1,220 @@
+================================================================================
+SUMMARY — inference-time-scaling-bench
+================================================================================
+
+WHAT WAS MEASURED
+-----------------
+How much does giving a language model more compute at inference time improve
+quality, and at what cost?
+
+Three forms of inference-time scaling were compared:
+  1. Repeated sampling    — generate N short answers, majority vote
+  2. Chain-of-thought     — generate one long reasoning trace
+  3. Self-consistency     — generate N long reasoning traces, majority vote or
+                            logprob reranking
+
+Models:       Qwen/Qwen2-0.5B-Instruct, Qwen/Qwen2-1.5B-Instruct
+Tasks:        32 arithmetic reasoning tasks across 6 types
+Task types:   arithmetic_chain, inventory, group_total, two_step_word,
+              comparison, conditional
+Strategies:   direct_greedy, repeated_sampling_majority (N=4,8),
+              cot_greedy (128, 256, 512 tokens),
+              cot_sampling_majority (N=2,4,8),
+              cot_best_of_n_logprob (N=2,4,8)
+Hardware:     NVIDIA RTX 2070 8GB
+Stack:        PyTorch · Transformers · Pandas · Matplotlib
+
+Quality metric: exact integer match between predicted and gold answer
+Cost metric:    latency_multiplier = strategy_latency / direct_greedy_latency
+
+
+MAIN RESULTS
+------------
+
+1. CHAIN-OF-THOUGHT IS THE DOMINANT LEVER
+
+   Without CoT, no strategy works reliably.
+   With CoT, accuracy jumps from near zero to 65-72% in a single step.
+
+   Qwen2-0.5B:
+     direct_greedy          acc=3.1%
+     repeated_sampling N=8  acc=6.2%    lat_x=8.3
+     cot_greedy_256         acc=65.6%   lat_x=10.5
+     cot_greedy_512         acc=65.6%   lat_x=10.6  (plateau)
+
+   Qwen2-1.5B:
+     direct_greedy          acc=6.2%
+     repeated_sampling N=8  acc=6.2%    lat_x=8.8
+     cot_greedy_256         acc=71.9%   lat_x=9.5
+     cot_greedy_512         acc=71.9%   lat_x=9.5   (plateau)
+
+
+2. cot_greedy_256 IS THE MOST EFFICIENT STRATEGY
+
+   Accuracy per unit of latency (acc / latency_multiplier):
+
+   Qwen2-0.5B:
+     cot_greedy_256              0.0623   <- best
+     cot_sampling_majority N=2   0.0220
+     cot_best_of_n_logprob N=2   0.0251
+
+   Qwen2-1.5B:
+     cot_greedy_256              0.0758   <- best
+     cot_sampling_majority N=2   0.0411
+     cot_best_of_n_logprob N=2   0.0386
+
+   A single reasoning trace of 256 tokens delivers the most accuracy
+   per unit of inference compute in both models.
+
+
+3. cot_greedy_512 ADDS NOTHING OVER cot_greedy_256
+
+   Both produce the same accuracy (65.6% and 71.9%) because models
+   typically stop reasoning at 170-180 tokens. Allocating 512 tokens
+   is wasteful — the additional budget is never used.
+
+   Implication: token budget should be set empirically per task type,
+   not arbitrarily. For these tasks, 256 tokens is the right budget.
+
+
+4. DEPTH VS DIVERSITY DEPENDS ON MODEL SIZE
+
+   When comparing single long trace vs N shorter traces at similar cost:
+
+   Qwen2-0.5B:
+     cot_greedy_256          acc=0.656   tok_x=13.2   <- winner
+     cot_majority_n=2        acc=0.500   tok_x=27.5
+
+   Qwen2-1.5B:
+     cot_greedy_256          acc=0.719   tok_x=9.5
+     cot_majority_n=2        acc=0.750   tok_x=18.0   <- winner
+
+   For the smaller model, one deep trace beats multiple shallow traces.
+   The model's reasoning space is limited enough that sampling more from
+   it does not help.
+
+   For the larger model, traces are diverse enough that voting improves
+   accuracy beyond what any single trace achieves.
+
+
+5. BEST STRATEGY AT EACH LATENCY BUDGET
+
+   Qwen2-0.5B:
+     ~5x    repeated_sampling N=4  acc=0.000  (no gain)
+     ~10x   cot_greedy_256         acc=0.656  <- first useful point
+     ~20x   cot_best_of_n N=2      acc=0.562
+     ~50x+  cot_best_of_n N=4      acc=0.500
+
+   Qwen2-1.5B:
+     ~5x    cot_greedy_128         acc=0.094
+     ~10x   cot_greedy_256         acc=0.719  <- sweet spot
+     ~20x   cot_majority N=2       acc=0.750
+     ~50x+  cot_majority N=8       acc=0.875
+
+   For Qwen2-1.5B, the jump from ~5x to ~10x is enormous: 9.4% to 71.9%.
+   All subsequent gains are much smaller per unit of additional compute.
+
+
+6. DIMINISHING RETURNS ARE SEVERE
+
+   Qwen2-0.5B, cot_sampling_majority:
+     N=2  acc=0.500  lat_x=22.8
+     N=4  acc=0.500  lat_x=46.4  delta=+0.000  <- zero gain at 2x cost
+     N=8  acc=0.625  lat_x=89.6  delta=+0.125
+
+   Qwen2-1.5B, cot_sampling_majority:
+     N=2  acc=0.750  lat_x=18.3
+     N=4  acc=0.844  lat_x=37.1  delta=+0.094
+     N=8  acc=0.875  lat_x=73.7  delta=+0.031  <- near zero at 2x cost
+
+
+7. CONDITIONAL TASKS RESIST ALL STRATEGIES
+
+   accuracy on conditional task type:
+
+   Qwen2-0.5B:  direct=0.00  cot256=0.00  majority_n4=0.00
+   Qwen2-1.5B:  direct=0.20  cot256=0.20  majority_n4=0.40
+
+   Inference-time scaling does not universally rescue task types that the
+   model does not handle well at baseline. For conditional reasoning,
+   neither CoT depth nor self-consistency voting helps the smaller model.
+
+   accuracy on strongest task types (Qwen2-1.5B, cot_majority_n4):
+     comparison     1.00
+     group_total    1.00
+     inventory      1.00
+     two_step_word  1.00
+     arithmetic     0.83
+     conditional    0.40
+
+
+OPERATIONAL RECOMMENDATIONS
+----------------------------
+If you need to allocate inference compute:
+
+  1. Always use CoT. Repeated sampling without reasoning traces is
+     nearly useless for multi-step arithmetic.
+
+  2. Use cot_greedy_256 as the baseline. It delivers the best
+     accuracy per compute unit in both models.
+
+  3. Extend to self-consistency only if you can afford 15-20x latency.
+     Below that budget, cot_greedy_256 is more efficient.
+
+  4. Do not over-allocate token budget. Measure where the model stops
+     generating useful reasoning and set the budget there, not arbitrarily.
+
+  5. Expect task-type ceiling effects. For tasks requiring conditional
+     reasoning, improve the model or the prompt rather than scaling
+     inference compute.
+
+
+IMPLICATIONS FOR RELATED PROJECTS
+----------------------------------
+sampling-strategy-bench:
+  Confirmed that sampling strategy matters less than the reasoning
+  prompt structure. Without CoT, N repeated samples produce near-zero gain.
+
+output-length-predictor-bench:
+  CoT output length plateaus at 170-180 tokens on these tasks regardless
+  of budget. Predicting output length would save significant wasted compute
+  at budget=512.
+
+batched-speculative-decoding:
+  CoT sequences of 170-180 tokens are long enough to benefit from
+  speculative decoding. The scaling curves here suggest where speculation
+  would be most cost-effective.
+
+slo-aware-autoscaling-sim:
+  At 10x latency multiplier for cot_greedy_256, a serving system
+  would need roughly 10x the capacity to maintain the same throughput
+  as direct_greedy. Autoscaling policy must account for this.
+
+
+WHAT WAS NOT MEASURED
+---------------------
+- Tasks requiring factual recall, code, or open-ended generation
+- Models beyond the Qwen2-0.5B and 1.5B family
+- Temperature sensitivity of self-consistency results
+- Effect of prompt engineering on CoT quality
+- True token budget prediction (stopping generation at plateau)
+
+
+OUTPUT FILES
+------------
+results/
+  runs.csv       — per-task per-strategy raw results
+  summary.csv    — aggregated by model, strategy, setting
+  per_type.csv   — accuracy by task type
+
+plots/
+  01_accuracy_vs_n.png        — accuracy vs N for sampling strategies
+  02_cot_depth.png            — CoT accuracy vs token budget
+  03_frontier_latency.png     — accuracy vs latency multiplier (all strategies)
+  04_frontier_tokens.png      — accuracy vs token multiplier
+  05_self_consistency.png     — majority vs logprob reranking vs single trace
+  06_efficiency.png           — accuracy per unit of latency
+  07_per_task_type.png        — accuracy by task type
+  08_depth_vs_diversity.png   — single long trace vs N shorter traces
+
+================================================================================
